@@ -253,12 +253,25 @@ jobs:
             npm audit --omit=dev --audit-level=high
           fi
 
+      - name: Clean residual gitleaks temp files
+        if: inputs.run_gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+
       - name: Secret scan
         if: inputs.run_gitleaks
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+
+      - name: Cleanup gitleaks temp files
+        if: always() && inputs.run_gitleaks
+        shell: bash
+        run: |
+          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
 
   build_ui:
     name: Build & UI Guard

@@ -187,11 +187,23 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Clean residual gitleaks temp files
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+
       - name: Secret scan
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+
+      - name: Cleanup gitleaks temp files
+        if: always()
+        shell: bash
+        run: |
+          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
 
   frontend:
     name: Frontend build
