@@ -200,6 +200,22 @@ async function evaluateGeometry(page) {
   });
 }
 
+function isUntrustworthyHttpBase(baseUrl) {
+  const parsed = new URL(baseUrl);
+  if (parsed.protocol !== 'http:') {
+    return false;
+  }
+  return !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+}
+
+function isIgnoredCoopConsoleError(text, untrustworthyHttp) {
+  return (
+    untrustworthyHttp &&
+    text.includes('Cross-Origin-Opener-Policy header has been ignored') &&
+    text.includes('untrustworthy')
+  );
+}
+
 async function auditRouteViewport(browser, baseUrl, route, viewport, artifactsDir) {
   const context = await browser.newContext({
     viewport: { width: viewport.width, height: viewport.height },
@@ -208,10 +224,14 @@ async function auditRouteViewport(browser, baseUrl, route, viewport, artifactsDi
   const consoleErrors = [];
   const pageErrors = [];
   const failedResponses = [];
+  const untrustworthyHttp = isUntrustworthyHttpBase(baseUrl);
 
   page.on('console', (message) => {
     if (message.type() === 'error') {
-      consoleErrors.push(message.text());
+      const text = message.text();
+      if (!isIgnoredCoopConsoleError(text, untrustworthyHttp)) {
+        consoleErrors.push(text);
+      }
     }
   });
   page.on('pageerror', (error) => {
