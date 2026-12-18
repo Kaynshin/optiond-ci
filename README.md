@@ -4,7 +4,7 @@ Dépôt central public contenant le workflow GitHub Actions réutilisable (`ci-w
 
 ## Contenu
 
-- `.github/workflows/ci-web.yml` : workflow réutilisable (`workflow_call`) avec routage dynamique des runners (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`), format, lint, typecheck, tests, build, audit prod, gitleaks, UI Guard et vérification `docker build`.
+- `.github/workflows/ci-web.yml` : workflow réutilisable (`workflow_call`) découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Tests` -> `Security` -> `Build & UI Guard` -> `Docker build`) avec routage dynamique des runners (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
 - `.github/workflows/self-check.yml` : validation YAML/shell et auto-test de `ui-guard` sur ce dépôt.
 - `ui-guard/` : audit Playwright + `axe-core` (Desktop `1440x900` + Mobile `390x844`), aligné sur `playwright-core@1.66.1`.
 - `runner/` : stack Docker Compose (`playwright-server` `mcr.microsoft.com/playwright:v1.66.1-noble` + générateur `sync-repos.sh` pour `ai-server-01` et `nas-dev-vm`).
@@ -32,6 +32,15 @@ jobs:
     secrets:
       RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
 ```
+
+### Jobs séquentiels de `ci-web.yml`
+
+1. `route` (`Route`) : sélection dynamique du runner (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`) et calcul de `PLAYWRIGHT_WORKERS`.
+2. `quality` (`Quality (format, lint, typecheck)`) : format, lint et typecheck selon les inputs actifs.
+3. `tests` (`Tests`) : exécution de `test_cmd`.
+4. `security` (`Security (audit + gitleaks)`) : audit dépendances prod (`high` / `critical`) et scan gitleaks (`fetch-depth: 0`).
+5. `build_ui` (`Build & UI Guard`) : build production, audit UI Guard (Playwright + axe-core) et upload des artifacts.
+6. `docker` (`Docker build`) : vérification `docker build` + nettoyage image si `Dockerfile` est présent.
 
 ### Inputs principaux de `ci-web.yml`
 

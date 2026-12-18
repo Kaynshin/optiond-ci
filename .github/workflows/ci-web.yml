@@ -76,6 +76,7 @@ permissions:
 
 jobs:
   route:
+    name: Route
     runs-on: ubuntu-slim
     outputs:
       runs_on: ${{ steps.select.outputs.runs_on }}
@@ -123,16 +124,14 @@ jobs:
           echo "runs_on=${RUNS_ON}" >> "$GITHUB_OUTPUT"
           echo "playwright_workers=${WORKERS}" >> "$GITHUB_OUTPUT"
 
-  verify:
+  quality:
+    name: Quality (format, lint, typecheck)
     needs: route
+    if: ${{ inputs.run_format || inputs.run_lint || inputs.run_typecheck }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
-    env:
-      PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
@@ -171,15 +170,77 @@ jobs:
         shell: bash
         run: ${{ inputs.typecheck_cmd }}
 
+  tests:
+    name: Tests
+    needs: [route, quality]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_tests }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    env:
+      PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
       - name: Tests
-        if: inputs.run_tests
         shell: bash
         run: ${{ inputs.test_cmd }}
 
-      - name: Build
-        if: inputs.run_build
+  security:
+    name: Security (audit + gitleaks)
+    needs: [route, quality, tests]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_audit || inputs.run_gitleaks) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        if: inputs.run_audit && inputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        if: inputs.run_audit
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install dependencies
+        if: inputs.run_audit
         shell: bash
-        run: ${{ inputs.build_cmd }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
 
       - name: Dependency security audit
         if: inputs.run_audit
@@ -198,6 +259,44 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+
+  build_ui:
+    name: Build & UI Guard
+    needs: [route, quality, tests, security]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_build || inputs.run_ui_guard) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    env:
+      PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build
+        if: inputs.run_build
+        shell: bash
+        run: ${{ inputs.build_cmd }}
 
       - name: Checkout UI Guard toolkit
         if: inputs.run_ui_guard
@@ -292,8 +391,16 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  docker:
+    name: Docker build
+    needs: [route, quality, tests, security, build_ui]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_docker_build }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Docker build verification
-        if: inputs.run_docker_build
         shell: bash
         run: |
           set -euo pipefail

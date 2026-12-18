@@ -29,7 +29,9 @@ jobs:
               ci = yaml.safe_load(fh)
           triggers = ci.get(True) or ci.get("on") or {}
           assert "workflow_call" in triggers, "ci-web.yml must declare workflow_call"
-          assert "route" in ci["jobs"] and "verify" in ci["jobs"], "ci-web.yml must define route and verify jobs"
+          expected_jobs = ["route", "quality", "tests", "security", "build_ui", "docker"]
+          missing = [job for job in expected_jobs if job not in ci["jobs"]]
+          assert not missing, f"ci-web.yml missing jobs: {missing}"
           '
           bash -n runner/sync-repos.sh
 
