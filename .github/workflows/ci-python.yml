@@ -1,0 +1,255 @@
+name: CI Python Reusable
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        type: string
+        default: '3.12'
+      working_directory:
+        type: string
+        default: '.'
+      install_cmd:
+        type: string
+        default: ''
+      run_lint:
+        type: boolean
+        default: false
+      lint_cmd:
+        type: string
+        default: 'ruff check .'
+      run_tests:
+        type: boolean
+        default: true
+      test_cmd:
+        type: string
+        default: 'pytest'
+      run_gitleaks:
+        type: boolean
+        default: true
+      run_frontend_build:
+        type: boolean
+        default: false
+      frontend_directory:
+        type: string
+        default: 'frontend'
+      frontend_node_version:
+        type: string
+        default: '22'
+      frontend_build_cmd:
+        type: string
+        default: 'npm run build'
+      run_docker_build:
+        type: boolean
+        default: true
+      docker_contexts:
+        type: string
+        default: '.'
+    secrets:
+      RUNNER_ROUTER_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  route:
+    name: Route
+    runs-on: ubuntu-slim
+    outputs:
+      runs_on: ${{ steps.select.outputs.runs_on }}
+    steps:
+      - name: Select runner
+        id: select
+        env:
+          RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_ROUTER_TOKEN:-}" ]; then
+            echo 'runs_on=["self-hosted","homelab"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${RUNNER_ROUTER_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo '{}')
+
+          RUNS_ON=$(python3 -c '
+          import json, sys
+          data = json.loads(sys.stdin.read() or "{}")
+          runners = data.get("runners", [])
+          online_labels = set()
+          for runner in runners:
+              if runner.get("status") == "online":
+                  for label in runner.get("labels", []):
+                      name = label.get("name")
+                      if name:
+                          online_labels.add(name)
+          if "ai-server-01" in online_labels:
+              print("[\"self-hosted\",\"ai-server-01\"]")
+          elif "nas-dev-vm" in online_labels:
+              print("[\"self-hosted\",\"nas-dev-vm\"]")
+          else:
+              print("\"ubuntu-latest\"")
+          ' <<< "$RESPONSE")
+
+          echo "runs_on=${RUNS_ON}" >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Quality (lint)
+    needs: route
+    if: ${{ inputs.run_lint }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          INSTALL_CMD: ${{ inputs.install_cmd }}
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          VENV_BIN="$(pwd)/.venv/bin"
+          export PATH="${VENV_BIN}:${PATH}"
+          echo "${VENV_BIN}" >> "$GITHUB_PATH"
+          python -m pip install --upgrade pip
+          if [ -n "${INSTALL_CMD:-}" ]; then
+            bash -c "${INSTALL_CMD}"
+          elif [ -f pyproject.toml ]; then
+            pip install -e ".[dev]" || pip install -e .
+          elif [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+      - name: Lint
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: ${{ inputs.lint_cmd }}
+
+  tests:
+    name: Tests (pytest)
+    needs: [route, quality]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_tests }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          INSTALL_CMD: ${{ inputs.install_cmd }}
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          VENV_BIN="$(pwd)/.venv/bin"
+          export PATH="${VENV_BIN}:${PATH}"
+          echo "${VENV_BIN}" >> "$GITHUB_PATH"
+          python -m pip install --upgrade pip
+          if [ -n "${INSTALL_CMD:-}" ]; then
+            bash -c "${INSTALL_CMD}"
+          elif [ -f pyproject.toml ]; then
+            pip install -e ".[dev]" || pip install -e .
+          elif [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+      - name: Tests
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: ${{ inputs.test_cmd }}
+
+  security:
+    name: Security (gitleaks)
+    needs: [route, quality, tests]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_gitleaks }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+
+  frontend:
+    name: Frontend build
+    needs: [route, quality, tests, security]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_frontend_build }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.frontend_node_version }}
+
+      - name: Install frontend dependencies
+        working-directory: ${{ inputs.frontend_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build frontend
+        working-directory: ${{ inputs.frontend_directory }}
+        shell: bash
+        run: ${{ inputs.frontend_build_cmd }}
+
+  docker:
+    name: Docker build
+    needs: [route, quality, tests, security, frontend]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_docker_build }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Docker build verification
+        shell: bash
+        env:
+          DOCKER_CONTEXTS: ${{ inputs.docker_contexts }}
+        run: |
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1; then
+            exit 0
+          fi
+          NORMALIZED=$(printf '%s' "${DOCKER_CONTEXTS}" | tr '\r\n\t' '   ')
+          set -f
+          for ctx in $NORMALIZED; do
+            if [ -f "${ctx}/Dockerfile" ]; then
+              SAFE_CTX=$(printf '%s' "$ctx" | tr -cs 'a-zA-Z0-9_-' '-' | sed 's/^-*//;s/-*$//')
+              SAFE_CTX="${SAFE_CTX:-root}"
+              IMAGE_TAG="ci-verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SAFE_CTX}"
+              docker build -t "${IMAGE_TAG}" "${ctx}"
+              docker rmi -f "${IMAGE_TAG}"
+            fi
+          done
+          set +f

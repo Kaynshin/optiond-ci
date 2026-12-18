@@ -25,13 +25,17 @@ jobs:
               if not isinstance(doc, dict):
                   sys.exit(f"Invalid YAML root in {path}")
               print(f"OK YAML: {path}")
-          with open(".github/workflows/ci-web.yml", "r", encoding="utf-8") as fh:
-              ci = yaml.safe_load(fh)
-          triggers = ci.get(True) or ci.get("on") or {}
-          assert "workflow_call" in triggers, "ci-web.yml must declare workflow_call"
-          expected_jobs = ["route", "quality", "tests", "security", "build_ui", "docker"]
-          missing = [job for job in expected_jobs if job not in ci["jobs"]]
-          assert not missing, f"ci-web.yml missing jobs: {missing}"
+          workflow_specs = {
+              ".github/workflows/ci-web.yml": ["route", "quality", "tests", "security", "build_ui", "docker"],
+              ".github/workflows/ci-python.yml": ["route", "quality", "tests", "security", "frontend", "docker"],
+          }
+          for path, expected_jobs in workflow_specs.items():
+              with open(path, "r", encoding="utf-8") as fh:
+                  ci = yaml.safe_load(fh)
+              triggers = ci.get(True) or ci.get("on") or {}
+              assert "workflow_call" in triggers, f"{path} must declare workflow_call"
+              missing = [job for job in expected_jobs if job not in ci["jobs"]]
+              assert not missing, f"{path} missing jobs: {missing}"
           '
           bash -n runner/sync-repos.sh
 
