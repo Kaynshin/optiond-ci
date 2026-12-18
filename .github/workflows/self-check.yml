@@ -6,18 +6,31 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
-      - name: Validate YAML and shell scripts
+      - name: Validate YAML, security invariants, and shell scripts
+        shell: bash
         run: |
           set -euo pipefail
           python3 -c '
-          import glob, sys, yaml
+          import glob, json, re, sys, yaml
+
           files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob("runner/*.yml"))
           for path in files:
               with open(path, "r", encoding="utf-8") as fh:
@@ -25,19 +38,91 @@ jobs:
               if not isinstance(doc, dict):
                   sys.exit(f"Invalid YAML root in {path}")
               print(f"OK YAML: {path}")
+
           workflow_specs = {
-              ".github/workflows/ci-web.yml": ["route", "quality", "tests", "security", "build_ui", "docker"],
-              ".github/workflows/ci-python.yml": ["route", "quality", "tests", "security", "frontend", "docker"],
+              ".github/workflows/ci-web.yml": {
+                  "jobs": ["route", "quality", "tests", "security", "build_ui", "docker"],
+                  "inputs": [
+                      "package_manager", "node_version", "run_format", "format_cmd",
+                      "run_lint", "lint_cmd", "run_typecheck", "typecheck_cmd",
+                      "run_tests", "test_cmd", "run_build", "build_cmd",
+                      "run_audit", "run_gitleaks", "run_ui_guard", "ui_start_cmd",
+                      "ui_port", "ui_routes", "ui_custom_cmd", "ui_env", "run_docker_build",
+                  ],
+              },
+              ".github/workflows/ci-python.yml": {
+                  "jobs": ["route", "quality", "tests", "security", "frontend", "docker"],
+                  "inputs": [
+                      "python_version", "working_directory", "install_cmd",
+                      "run_lint", "lint_cmd", "run_tests", "test_cmd",
+                      "run_gitleaks", "run_frontend_build", "frontend_directory",
+                      "frontend_node_version", "frontend_build_cmd",
+                      "run_docker_build", "docker_contexts",
+                  ],
+              },
           }
-          for path, expected_jobs in workflow_specs.items():
+
+          injection_re = re.compile(r"\$\{\{\s*(github\.event\.|inputs\.)")
+
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
               with open(path, "r", encoding="utf-8") as fh:
-                  ci = yaml.safe_load(fh)
-              triggers = ci.get(True) or ci.get("on") or {}
-              assert "workflow_call" in triggers, f"{path} must declare workflow_call"
-              missing = [job for job in expected_jobs if job not in ci["jobs"]]
-              assert not missing, f"{path} missing jobs: {missing}"
+                  wf = yaml.safe_load(fh)
+              perms = wf.get("permissions")
+              assert isinstance(perms, dict) and perms, f"{path} must declare top-level permissions"
+              for k, v in perms.items():
+                  assert v == "read", f"{path} must not request non-read permission {k}:{v}"
+              if path in workflow_specs:
+                  assert "pull-requests" not in perms, f"{path} must not require pull-requests permission"
+                  triggers = wf.get(True) or wf.get("on") or {}
+                  assert "workflow_call" in triggers, f"{path} must declare workflow_call"
+                  declared_inputs = triggers["workflow_call"].get("inputs") or {}
+                  missing_inputs = [i for i in workflow_specs[path]["inputs"] if i not in declared_inputs]
+                  assert not missing_inputs, f"{path} missing backwards-compatible inputs: {missing_inputs}"
+                  missing_jobs = [j for j in workflow_specs[path]["jobs"] if j not in wf["jobs"]]
+                  assert not missing_jobs, f"{path} missing jobs: {missing_jobs}"
+              for job_id, job in wf["jobs"].items():
+                  assert isinstance(job.get("timeout-minutes"), int) and job["timeout-minutes"] > 0, (
+                      f"{path}:{job_id} must declare timeout-minutes"
+                  )
+                  for idx, step in enumerate(job.get("steps") or []):
+                      uses = step.get("uses") or ""
+                      assert "gitleaks/gitleaks-action" not in uses, (
+                          f"{path}:{job_id} step {idx} must not use gitleaks/gitleaks-action"
+                      )
+                      run_block = step.get("run") or ""
+                      match = injection_re.search(run_block)
+                      assert not match, (
+                          f"{path}:{job_id} step {idx} interpolates {match.group(0)} directly in run:"
+                      )
+              print(f"OK invariants: {path}")
+
+          with open("ui-guard/package.json", "r", encoding="utf-8") as fh:
+              pw_pkg = json.load(fh)["dependencies"]["playwright-core"].lstrip("^~")
+          with open("runner/docker-compose.yml", "r", encoding="utf-8") as fh:
+              compose = yaml.safe_load(fh)
+          pw_image = compose["services"]["playwright-server"]["image"]
+          assert f"v{pw_pkg}-" in pw_image, (
+              f"Playwright version mismatch: ui-guard={pw_pkg}, runner={pw_image}"
+          )
+          print(f"OK Playwright alignment: {pw_pkg}")
           '
           bash -n runner/sync-repos.sh
+          shellcheck -e SC1090 runner/sync-repos.sh
+
+      - name: Run actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          EXPECTED_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
+          ARCHIVE="${TMP_DIR}/actionlint.tar.gz"
+          URL="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -fsSL "${URL}" -o "${ARCHIVE}"
+          echo "${EXPECTED_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${ARCHIVE}" -C "${TMP_DIR}" actionlint
+          "${TMP_DIR}/actionlint"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -48,10 +133,15 @@ jobs:
 
       - name: Install UI Guard dependencies and Chromium
         working-directory: ui-guard
+        shell: bash
         run: |
-          npm ci
+          set -euo pipefail
+          npm ci --no-audit --no-fund
           npx playwright-core install --with-deps chromium
 
       - name: Run UI Guard self-test
         working-directory: ui-guard
-        run: npm test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test

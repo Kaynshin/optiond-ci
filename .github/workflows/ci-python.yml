@@ -24,6 +24,9 @@ on:
       test_cmd:
         type: string
         default: 'pytest'
+      run_audit:
+        type: boolean
+        default: false
       run_gitleaks:
         type: boolean
         default: true
@@ -51,17 +54,18 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   route:
     name: Route
     runs-on: ubuntu-slim
+    timeout-minutes: 5
     outputs:
       runs_on: ${{ steps.select.outputs.runs_on }}
     steps:
       - name: Select runner
         id: select
+        shell: bash
         env:
           RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
         run: |
@@ -71,30 +75,49 @@ jobs:
             exit 0
           fi
 
-          RESPONSE=$(curl -fsSL \
+          TMP_RESP="$(mktemp)"
+          trap 'rm -f "${TMP_RESP}"' EXIT INT TERM
+
+          HTTP_CODE=$(curl --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 2 -sSL \
+            -o "${TMP_RESP}" -w '%{http_code}' \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${RUNNER_ROUTER_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo '{}')
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo "000")
+
+          if [ "${HTTP_CODE}" != "200" ]; then
+            echo "::warning::GitHub runners API returned HTTP ${HTTP_CODE}; falling back to ubuntu-latest"
+            echo 'runs_on="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           RUNS_ON=$(python3 -c '
           import json, sys
-          data = json.loads(sys.stdin.read() or "{}")
+          try:
+              data = json.loads(sys.stdin.read() or "{}")
+          except Exception as exc:
+              print(f"::warning::Failed to parse runners API JSON: {exc}", file=sys.stderr)
+              print("\"ubuntu-latest\"")
+              sys.exit(0)
           runners = data.get("runners", [])
+          if not isinstance(runners, list):
+              print("\"ubuntu-latest\"")
+              sys.exit(0)
           online_labels = set()
           for runner in runners:
-              if runner.get("status") == "online":
+              if isinstance(runner, dict) and runner.get("status") == "online":
                   for label in runner.get("labels", []):
-                      name = label.get("name")
-                      if name:
-                          online_labels.add(name)
+                      if isinstance(label, dict):
+                          name = label.get("name")
+                          if name:
+                              online_labels.add(name)
           if "ai-server-01" in online_labels:
               print("[\"self-hosted\",\"ai-server-01\"]")
           elif "nas-dev-vm" in online_labels:
               print("[\"self-hosted\",\"nas-dev-vm\"]")
           else:
               print("\"ubuntu-latest\"")
-          ' <<< "$RESPONSE")
+          ' < "${TMP_RESP}")
 
           echo "runs_on=${RUNS_ON}" >> "$GITHUB_OUTPUT"
 
@@ -103,9 +126,13 @@ jobs:
     needs: route
     if: ${{ inputs.run_lint }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -117,8 +144,11 @@ jobs:
         shell: bash
         env:
           INSTALL_CMD: ${{ inputs.install_cmd }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+          PIP_NO_INPUT: '1'
         run: |
           set -euo pipefail
+          rm -rf .venv
           python -m venv .venv
           VENV_BIN="$(pwd)/.venv/bin"
           export PATH="${VENV_BIN}:${PATH}"
@@ -135,16 +165,24 @@ jobs:
       - name: Lint
         working-directory: ${{ inputs.working_directory }}
         shell: bash
-        run: ${{ inputs.lint_cmd }}
+        env:
+          LINT_CMD: ${{ inputs.lint_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${LINT_CMD}"
 
   tests:
     name: Tests (pytest)
     needs: [route, quality]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_tests }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -156,8 +194,11 @@ jobs:
         shell: bash
         env:
           INSTALL_CMD: ${{ inputs.install_cmd }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+          PIP_NO_INPUT: '1'
         run: |
           set -euo pipefail
+          rm -rf .venv
           python -m venv .venv
           VENV_BIN="$(pwd)/.venv/bin"
           export PATH="${VENV_BIN}:${PATH}"
@@ -174,45 +215,136 @@ jobs:
       - name: Tests
         working-directory: ${{ inputs.working_directory }}
         shell: bash
-        run: ${{ inputs.test_cmd }}
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${TEST_CMD}"
 
   security:
     name: Security (gitleaks)
     needs: [route, quality, tests]
-    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_gitleaks }}
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_gitleaks || inputs.run_audit) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          clean: true
+          persist-credentials: false
 
-      - name: Clean residual gitleaks temp files
+      - name: Setup Python
+        if: inputs.run_audit
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Dependency security audit
+        if: inputs.run_audit
+        working-directory: ${{ inputs.working_directory }}
         shell: bash
+        env:
+          INSTALL_CMD: ${{ inputs.install_cmd }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+          PIP_NO_INPUT: '1'
         run: |
           set -euo pipefail
-          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+          rm -rf .venv
+          python -m venv .venv
+          VENV_BIN="$(pwd)/.venv/bin"
+          export PATH="${VENV_BIN}:${PATH}"
+          python -m pip install --upgrade pip pip-audit
+          if [ -n "${INSTALL_CMD:-}" ]; then
+            bash -c "${INSTALL_CMD}"
+          elif [ -f pyproject.toml ]; then
+            pip install -e .
+          elif [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip-audit
 
       - name: Secret scan
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
-
-      - name: Cleanup gitleaks temp files
-        if: always()
+        if: inputs.run_gitleaks
         shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
-          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          ARCH_RAW="$(uname -m)"
+          case "${ARCH_RAW}" in
+            x86_64|amd64)
+              ARCH="x64"
+              EXPECTED_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+              ;;
+            aarch64|arm64)
+              ARCH="arm64"
+              EXPECTED_SHA256="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+              ;;
+            *)
+              echo "::error::Unsupported architecture for gitleaks: ${ARCH_RAW}"
+              exit 1
+              ;;
+          esac
+
+          CACHE_DIR="${RUNNER_TOOL_CACHE:-/tmp}/gitleaks/${GITLEAKS_VERSION}/${ARCH}"
+          GITLEAKS_BIN="${CACHE_DIR}/gitleaks"
+
+          if [ ! -x "${GITLEAKS_BIN}" ]; then
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
+            ARCHIVE="${TMP_DIR}/gitleaks.tar.gz"
+            URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz"
+            curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL "${URL}" -o "${ARCHIVE}"
+            echo "${EXPECTED_SHA256}  ${ARCHIVE}" | sha256sum -c -
+            tar -xzf "${ARCHIVE}" -C "${TMP_DIR}" gitleaks
+            chmod +x "${TMP_DIR}/gitleaks"
+            mkdir -p "${CACHE_DIR}"
+            mv -f "${TMP_DIR}/gitleaks" "${GITLEAKS_BIN}.tmp.$$"
+            mv -f "${GITLEAKS_BIN}.tmp.$$" "${GITLEAKS_BIN}"
+            rm -rf "${TMP_DIR}"
+            trap - EXIT INT TERM
+          fi
+
+          LOG_RANGE=""
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+            elif git cat-file -e "${GITHUB_SHA}~1^{commit}" 2>/dev/null; then
+              LOG_RANGE="${GITHUB_SHA}~1..${GITHUB_SHA}"
+            fi
+          fi
+
+          if [ -n "${LOG_RANGE}" ]; then
+            if [ "$(git rev-list --count "${LOG_RANGE}")" -eq 0 ]; then
+              echo "No commits in range ${LOG_RANGE}; skipping gitleaks scan."
+              exit 0
+            fi
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 --log-opts="${LOG_RANGE}" .
+          else
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 .
+          fi
 
   frontend:
     name: Frontend build
     needs: [route, quality, tests, security]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_frontend_build }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -225,24 +357,32 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund
           else
-            npm install
+            npm install --no-audit --no-fund
           fi
 
       - name: Build frontend
         working-directory: ${{ inputs.frontend_directory }}
         shell: bash
-        run: ${{ inputs.frontend_build_cmd }}
+        env:
+          FRONTEND_BUILD_CMD: ${{ inputs.frontend_build_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${FRONTEND_BUILD_CMD}"
 
   docker:
     name: Docker build
     needs: [route, quality, tests, security, frontend]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_docker_build }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Docker build verification
         shell: bash
@@ -253,6 +393,14 @@ jobs:
           if ! command -v docker >/dev/null 2>&1; then
             exit 0
           fi
+          BUILT_TAGS=()
+          cleanup_docker() {
+            for tag in "${BUILT_TAGS[@]}"; do
+              docker rmi -f "${tag}" >/dev/null 2>&1 || true
+            done
+            docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+          }
+          trap cleanup_docker EXIT INT TERM
           NORMALIZED=$(printf '%s' "${DOCKER_CONTEXTS}" | tr '\r\n\t' '   ')
           set -f
           for ctx in $NORMALIZED; do
@@ -260,8 +408,8 @@ jobs:
               SAFE_CTX=$(printf '%s' "$ctx" | tr -cs 'a-zA-Z0-9_-' '-' | sed 's/^-*//;s/-*$//')
               SAFE_CTX="${SAFE_CTX:-root}"
               IMAGE_TAG="ci-verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SAFE_CTX}"
+              BUILT_TAGS+=("${IMAGE_TAG}")
               docker build -t "${IMAGE_TAG}" "${ctx}"
-              docker rmi -f "${IMAGE_TAG}"
             fi
           done
           set +f

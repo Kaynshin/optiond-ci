@@ -72,18 +72,19 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   route:
     name: Route
     runs-on: ubuntu-slim
+    timeout-minutes: 5
     outputs:
       runs_on: ${{ steps.select.outputs.runs_on }}
       playwright_workers: ${{ steps.select.outputs.playwright_workers }}
     steps:
       - name: Select runner
         id: select
+        shell: bash
         env:
           RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
         run: |
@@ -94,30 +95,50 @@ jobs:
             exit 0
           fi
 
-          RESPONSE=$(curl -fsSL \
+          TMP_RESP="$(mktemp)"
+          trap 'rm -f "${TMP_RESP}"' EXIT INT TERM
+
+          HTTP_CODE=$(curl --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 2 -sSL \
+            -o "${TMP_RESP}" -w '%{http_code}' \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${RUNNER_ROUTER_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo '{}')
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo "000")
+
+          if [ "${HTTP_CODE}" != "200" ]; then
+            echo "::warning::GitHub runners API returned HTTP ${HTTP_CODE}; falling back to ubuntu-latest"
+            echo 'runs_on="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            echo 'playwright_workers=2' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           SELECTION=$(python3 -c '
           import json, sys
-          data = json.loads(sys.stdin.read() or "{}")
+          try:
+              data = json.loads(sys.stdin.read() or "{}")
+          except Exception as exc:
+              print(f"::warning::Failed to parse runners API JSON: {exc}", file=sys.stderr)
+              print("\"ubuntu-latest\"\t2")
+              sys.exit(0)
           runners = data.get("runners", [])
+          if not isinstance(runners, list):
+              print("\"ubuntu-latest\"\t2")
+              sys.exit(0)
           online_labels = set()
           for runner in runners:
-              if runner.get("status") == "online":
+              if isinstance(runner, dict) and runner.get("status") == "online":
                   for label in runner.get("labels", []):
-                      name = label.get("name")
-                      if name:
-                          online_labels.add(name)
+                      if isinstance(label, dict):
+                          name = label.get("name")
+                          if name:
+                              online_labels.add(name)
           if "ai-server-01" in online_labels:
               print("[\"self-hosted\",\"ai-server-01\"]\t4")
           elif "nas-dev-vm" in online_labels:
               print("[\"self-hosted\",\"nas-dev-vm\"]\t1")
           else:
               print("\"ubuntu-latest\"\t2")
-          ' <<< "$RESPONSE")
+          ' < "${TMP_RESP}")
 
           RUNS_ON=$(printf '%s' "$SELECTION" | cut -f1)
           WORKERS=$(printf '%s' "$SELECTION" | cut -f2)
@@ -129,9 +150,13 @@ jobs:
     needs: route
     if: ${{ inputs.run_format || inputs.run_lint || inputs.run_typecheck }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
@@ -145,41 +170,74 @@ jobs:
 
       - name: Install dependencies
         shell: bash
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
-            pnpm install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          case "${PACKAGE_MANAGER}" in
+            pnpm)
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              if ! command -v yarn >/dev/null 2>&1; then
+                corepack enable
+              fi
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install
+              fi
+              ;;
+            *)
+              if [ -f package-lock.json ]; then
+                npm ci --no-audit --no-fund
+              else
+                npm install --no-audit --no-fund
+              fi
+              ;;
+          esac
 
       - name: Format check
         if: inputs.run_format
         shell: bash
-        run: ${{ inputs.format_cmd }}
+        env:
+          FORMAT_CMD: ${{ inputs.format_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${FORMAT_CMD}"
 
       - name: Lint
         if: inputs.run_lint
         shell: bash
-        run: ${{ inputs.lint_cmd }}
+        env:
+          LINT_CMD: ${{ inputs.lint_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${LINT_CMD}"
 
       - name: Typecheck
         if: inputs.run_typecheck
         shell: bash
-        run: ${{ inputs.typecheck_cmd }}
+        env:
+          TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${TYPECHECK_CMD}"
 
   tests:
     name: Tests
     needs: [route, quality]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_tests }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 20
     env:
       PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
@@ -193,30 +251,54 @@ jobs:
 
       - name: Install dependencies
         shell: bash
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
-            pnpm install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          case "${PACKAGE_MANAGER}" in
+            pnpm)
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              if ! command -v yarn >/dev/null 2>&1; then
+                corepack enable
+              fi
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install
+              fi
+              ;;
+            *)
+              if [ -f package-lock.json ]; then
+                npm ci --no-audit --no-fund
+              else
+                npm install --no-audit --no-fund
+              fi
+              ;;
+          esac
 
       - name: Tests
         shell: bash
-        run: ${{ inputs.test_cmd }}
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${TEST_CMD}"
 
   security:
     name: Security (audit + gitleaks)
     needs: [route, quality, tests]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_audit || inputs.run_gitleaks) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          clean: true
+          persist-credentials: false
 
       - name: Setup pnpm
         if: inputs.run_audit && inputs.package_manager == 'pnpm'
@@ -232,57 +314,137 @@ jobs:
       - name: Install dependencies
         if: inputs.run_audit
         shell: bash
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
-            pnpm install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          case "${PACKAGE_MANAGER}" in
+            pnpm)
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              if ! command -v yarn >/dev/null 2>&1; then
+                corepack enable
+              fi
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install
+              fi
+              ;;
+            *)
+              if [ -f package-lock.json ]; then
+                npm ci --no-audit --no-fund
+              else
+                npm install --no-audit --no-fund
+              fi
+              ;;
+          esac
 
       - name: Dependency security audit
         if: inputs.run_audit
         shell: bash
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
-            pnpm audit --prod --audit-level=high
-          else
-            npm audit --omit=dev --audit-level=high
-          fi
-
-      - name: Clean residual gitleaks temp files
-        if: inputs.run_gitleaks
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+          case "${PACKAGE_MANAGER}" in
+            pnpm)
+              pnpm audit --prod --audit-level=high
+              ;;
+            yarn)
+              if ! command -v yarn >/dev/null 2>&1; then
+                corepack enable
+              fi
+              yarn audit --groups dependencies --level high
+              ;;
+            *)
+              npm audit --omit=dev --audit-level=high
+              ;;
+          esac
 
       - name: Secret scan
         if: inputs.run_gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
-
-      - name: Cleanup gitleaks temp files
-        if: always() && inputs.run_gitleaks
         shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
-          rm -rf /tmp/gitleaks.tmp /tmp/gitleaks* "${RUNNER_TEMP:-/tmp}/gitleaks.tmp" "${RUNNER_TEMP:-/tmp}/gitleaks"*
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          ARCH_RAW="$(uname -m)"
+          case "${ARCH_RAW}" in
+            x86_64|amd64)
+              ARCH="x64"
+              EXPECTED_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+              ;;
+            aarch64|arm64)
+              ARCH="arm64"
+              EXPECTED_SHA256="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+              ;;
+            *)
+              echo "::error::Unsupported architecture for gitleaks: ${ARCH_RAW}"
+              exit 1
+              ;;
+          esac
+
+          CACHE_DIR="${RUNNER_TOOL_CACHE:-/tmp}/gitleaks/${GITLEAKS_VERSION}/${ARCH}"
+          GITLEAKS_BIN="${CACHE_DIR}/gitleaks"
+
+          if [ ! -x "${GITLEAKS_BIN}" ]; then
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
+            ARCHIVE="${TMP_DIR}/gitleaks.tar.gz"
+            URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz"
+            curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL "${URL}" -o "${ARCHIVE}"
+            echo "${EXPECTED_SHA256}  ${ARCHIVE}" | sha256sum -c -
+            tar -xzf "${ARCHIVE}" -C "${TMP_DIR}" gitleaks
+            chmod +x "${TMP_DIR}/gitleaks"
+            mkdir -p "${CACHE_DIR}"
+            mv -f "${TMP_DIR}/gitleaks" "${GITLEAKS_BIN}.tmp.$$"
+            mv -f "${GITLEAKS_BIN}.tmp.$$" "${GITLEAKS_BIN}"
+            rm -rf "${TMP_DIR}"
+            trap - EXIT INT TERM
+          fi
+
+          LOG_RANGE=""
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+            elif git cat-file -e "${GITHUB_SHA}~1^{commit}" 2>/dev/null; then
+              LOG_RANGE="${GITHUB_SHA}~1..${GITHUB_SHA}"
+            fi
+          fi
+
+          if [ -n "${LOG_RANGE}" ]; then
+            if [ "$(git rev-list --count "${LOG_RANGE}")" -eq 0 ]; then
+              echo "No commits in range ${LOG_RANGE}; skipping gitleaks scan."
+              exit 0
+            fi
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 --log-opts="${LOG_RANGE}" .
+          else
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 .
+          fi
 
   build_ui:
     name: Build & UI Guard
     needs: [route, quality, tests, security]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_build || inputs.run_ui_guard) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 20
     env:
       PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
@@ -296,20 +458,41 @@ jobs:
 
       - name: Install dependencies
         shell: bash
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
-            pnpm install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          case "${PACKAGE_MANAGER}" in
+            pnpm)
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              if ! command -v yarn >/dev/null 2>&1; then
+                corepack enable
+              fi
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install
+              fi
+              ;;
+            *)
+              if [ -f package-lock.json ]; then
+                npm ci --no-audit --no-fund
+              else
+                npm install --no-audit --no-fund
+              fi
+              ;;
+          esac
 
       - name: Build
         if: inputs.run_build
         shell: bash
-        run: ${{ inputs.build_cmd }}
+        env:
+          BUILD_CMD: ${{ inputs.build_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${BUILD_CMD}"
 
       - name: Checkout UI Guard toolkit
         if: inputs.run_ui_guard
@@ -318,6 +501,7 @@ jobs:
           repository: Kaynshin/optiond-ci
           ref: main
           path: _optiond_ci
+          clean: true
           persist-credentials: false
 
       - name: Install UI Guard dependencies
@@ -342,10 +526,24 @@ jobs:
           UI_ARTIFACTS_DIR: ui-guard-artifacts
         run: |
           set -euo pipefail
+          rm -rf "${UI_ARTIFACTS_DIR}" ui-server.log
+
+          if command -v fuser >/dev/null 2>&1; then
+            fuser -k "${UI_PORT}/tcp" >/dev/null 2>&1 || true
+          fi
+
           if [ -n "${UI_ENV_RAW:-}" ]; then
-            while IFS= read -r line; do
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
               [ -z "$line" ] && continue
-              export "$line"
+              case "$line" in
+                \#*) continue ;;
+              esac
+              key="${line%%=*}"
+              val="${line#*=}"
+              if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                export "${key}=${val}"
+              fi
             done <<< "$UI_ENV_RAW"
           fi
 
@@ -353,7 +551,10 @@ jobs:
           export HOSTNAME="0.0.0.0"
           UI_HEALTH_URL="http://127.0.0.1:${UI_PORT}"
           if [ -n "${PLAYWRIGHT_WS_ENDPOINT:-}" ] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"127.0.0.1"* ]] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"localhost"* ]]; then
-            UI_HOST=$(hostname -i | awk '{print $1}')
+            UI_HOST="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            if [ -z "${UI_HOST}" ]; then
+              UI_HOST="$(hostname -i | awk '{print $1}')"
+            fi
             export UI_BASE_URL="http://${UI_HOST}:${UI_PORT}"
           else
             export UI_BASE_URL="${UI_HEALTH_URL}"
@@ -367,9 +568,10 @@ jobs:
               kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill -TERM "$SERVER_PID" 2>/dev/null || true
               sleep 1
               kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
             fi
           }
-          trap cleanup EXIT
+          trap cleanup EXIT INT TERM
 
           READY=0
           for _ in $(seq 1 60); do
@@ -409,9 +611,13 @@ jobs:
     needs: [route, quality, tests, security, build_ui]
     if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_docker_build }}
     runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
 
       - name: Docker build verification
         shell: bash
@@ -419,6 +625,10 @@ jobs:
           set -euo pipefail
           if [ -f Dockerfile ] && command -v docker >/dev/null 2>&1; then
             IMAGE_TAG="ci-verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            cleanup_docker() {
+              docker rmi -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
+              docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+            }
+            trap cleanup_docker EXIT INT TERM
             docker build -t "${IMAGE_TAG}" .
-            docker rmi -f "${IMAGE_TAG}"
           fi

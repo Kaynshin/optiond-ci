@@ -67,6 +67,7 @@ esac
 
     printf '  %s:\n' "${service_name}"
     printf '    image: myoung34/github-runner:ubuntu-noble\n'
+    printf '    init: true\n'
     printf '    restart: unless-stopped\n'
     printf '    cpus: "%s"\n' "${RUNNER_CPUS}"
     printf '    mem_limit: %s\n' "${RUNNER_MEM}"
@@ -74,7 +75,7 @@ esac
     printf '      - playwright-server\n'
     printf '    environment:\n'
     printf '      - REPO_URL=https://github.com/%s\n' "${repo_path}"
-    printf '      - ACCESS_TOKEN=${GITHUB_ACCESS_TOKEN}\n'
+    printf "      - ACCESS_TOKEN=\${GITHUB_ACCESS_TOKEN}\n"
     printf '      - RUNNER_NAME=%s\n' "${runner_name}"
     printf '      - RUNNER_WORKDIR=/tmp/runner/work\n'
     printf '      - LABELS=self-hosted,homelab,%s\n' "${RUNNER_HOST_LABEL}"

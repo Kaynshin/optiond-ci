@@ -6,7 +6,7 @@ Dépôt central public contenant les workflows GitHub Actions réutilisables (`c
 
 - `.github/workflows/ci-web.yml` : workflow réutilisable (`workflow_call`) pour projets Web/Node découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Tests` -> `Security` -> `Build & UI Guard` -> `Docker build`) avec routage dynamique des runners (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
 - `.github/workflows/ci-python.yml` : workflow réutilisable (`workflow_call`) pour projets Python et multi-stack Python + Frontend découpé en 6 jobs séquentiels (`Route` -> `Quality (lint)` -> `Tests (pytest)` -> `Security (gitleaks)` -> `Frontend build` -> `Docker build`) avec le même routage dynamique des runners.
-- `.github/workflows/self-check.yml` : validation YAML/shell et auto-test de `ui-guard` sur ce dépôt.
+- `.github/workflows/self-check.yml` : validation YAML, invariants de sécurité/rétrocompatibilité, `actionlint`, `shellcheck` et auto-test de `ui-guard` sur ce dépôt.
 - `ui-guard/` : audit Playwright + `axe-core` (Desktop `1440x900` + Mobile `390x844`), aligné sur `playwright-core@1.66.1`.
 - `runner/` : stack Docker Compose (`playwright-server` `mcr.microsoft.com/playwright:v1.66.1-noble` + générateur `sync-repos.sh` pour `ai-server-01` et `nas-dev-vm`).
 
@@ -23,7 +23,9 @@ on:
     branches: [dev, main]
 permissions:
   contents: read
-  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   ci:
     uses: Kaynshin/optiond-ci/.github/workflows/ci-web.yml@main
@@ -47,7 +49,7 @@ jobs:
 
 | Input | Défaut | Rôle |
 | --- | --- | --- |
-| `package_manager` | `npm` | `npm` ou `pnpm` |
+| `package_manager` | `npm` | `npm`, `pnpm` ou `yarn` |
 | `node_version` | `'22'` | Version Node.js |
 | `run_format` / `format_cmd` | `false` / `npm run format:check` | Vérification formatage |
 | `run_lint` / `lint_cmd` | `true` / `npm run lint` | Lint |
@@ -55,7 +57,7 @@ jobs:
 | `run_tests` / `test_cmd` | `true` / `npm test` | Tests unitaires |
 | `run_build` / `build_cmd` | `true` / `npm run build` | Build production |
 | `run_audit` | `true` | Audit prod `high` / `critical` |
-| `run_gitleaks` | `true` | Scan de secrets |
+| `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
 | `run_ui_guard` | `true` | Audit Playwright + axe-core |
 | `ui_start_cmd` / `ui_port` / `ui_routes` | `npm run start` / `'3000'` / `/` | Démarrage app & routes auditées |
 | `ui_custom_cmd` / `ui_env` | `''` / `''` | Commande additionnelle et env UI |
@@ -74,7 +76,9 @@ on:
     branches: [dev, main]
 permissions:
   contents: read
-  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   ci:
     uses: Kaynshin/optiond-ci/.github/workflows/ci-python.yml@main
@@ -107,7 +111,8 @@ jobs:
 | `install_cmd` | `''` | Commande d'installation custom (vide = auto-détection `pyproject.toml` ou `requirements.txt` dans `.venv`) |
 | `run_lint` / `lint_cmd` | `false` / `'ruff check .'` | Lint Python |
 | `run_tests` / `test_cmd` | `true` / `'pytest'` | Tests Python |
-| `run_gitleaks` | `true` | Scan de secrets |
+| `run_audit` | `false` | Audit dépendances Python (`pip-audit`) |
+| `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
 | `run_frontend_build` | `false` | Active le job de build frontend Node.js |
 | `frontend_directory` | `'frontend'` | Répertoire du frontend |
 | `frontend_node_version` | `'22'` | Version Node.js du build frontend |
