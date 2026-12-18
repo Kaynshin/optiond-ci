@@ -197,6 +197,7 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
 
       - name: Checkout UI Guard toolkit
         if: inputs.run_ui_guard
@@ -237,7 +238,14 @@ jobs:
           fi
 
           export PORT="${UI_PORT}"
-          export UI_BASE_URL="http://127.0.0.1:${UI_PORT}"
+          export HOSTNAME="0.0.0.0"
+          UI_HEALTH_URL="http://127.0.0.1:${UI_PORT}"
+          if [ -n "${PLAYWRIGHT_WS_ENDPOINT:-}" ] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"127.0.0.1"* ]] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"localhost"* ]]; then
+            UI_HOST=$(hostname -i | awk '{print $1}')
+            export UI_BASE_URL="http://${UI_HOST}:${UI_PORT}"
+          else
+            export UI_BASE_URL="${UI_HEALTH_URL}"
+          fi
 
           setsid bash -c "${UI_START_CMD}" > ui-server.log 2>&1 &
           SERVER_PID=$!
@@ -257,7 +265,7 @@ jobs:
               cat ui-server.log
               exit 1
             fi
-            if curl -fsS -o /dev/null --max-time 2 "${UI_BASE_URL}"; then
+            if curl -fsS -o /dev/null --max-time 2 "${UI_HEALTH_URL}"; then
               READY=1
               break
             fi
