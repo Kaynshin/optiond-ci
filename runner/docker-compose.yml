@@ -1,0 +1,22 @@
+services:
+  playwright-server:
+    image: mcr.microsoft.com/playwright:v1.66.1-noble
+    init: true
+    ipc: host
+    restart: unless-stopped
+    command:
+      - npx
+      - playwright
+      - run-server
+      - --port
+      - '3000'
+      - --host
+      - 0.0.0.0
+    ports:
+      - '${PLAYWRIGHT_BIND_HOST:-127.0.0.1}:${PLAYWRIGHT_PORT:-3000}:3000'
+    networks:
+      - optiond-ci-net
+
+networks:
+  optiond-ci-net:
+    name: optiond-ci-net

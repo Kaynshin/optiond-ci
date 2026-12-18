@@ -1,0 +1,51 @@
+name: Self Check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate YAML and shell scripts
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import glob, sys, yaml
+          files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob("runner/*.yml"))
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  doc = yaml.safe_load(fh)
+              if not isinstance(doc, dict):
+                  sys.exit(f"Invalid YAML root in {path}")
+              print(f"OK YAML: {path}")
+          with open(".github/workflows/ci-web.yml", "r", encoding="utf-8") as fh:
+              ci = yaml.safe_load(fh)
+          triggers = ci.get(True) or ci.get("on") or {}
+          assert "workflow_call" in triggers, "ci-web.yml must declare workflow_call"
+          assert "route" in ci["jobs"] and "verify" in ci["jobs"], "ci-web.yml must define route and verify jobs"
+          '
+          bash -n runner/sync-repos.sh
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui-guard/package-lock.json
+
+      - name: Install UI Guard dependencies and Chromium
+        working-directory: ui-guard
+        run: |
+          npm ci
+          npx playwright-core install --with-deps chromium
+
+      - name: Run UI Guard self-test
+        working-directory: ui-guard
+        run: npm test

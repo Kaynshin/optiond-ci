@@ -1,0 +1,292 @@
+name: CI Web Reusable
+
+on:
+  workflow_call:
+    inputs:
+      package_manager:
+        type: string
+        default: npm
+      node_version:
+        type: string
+        default: '22'
+      run_format:
+        type: boolean
+        default: false
+      format_cmd:
+        type: string
+        default: npm run format:check
+      run_lint:
+        type: boolean
+        default: true
+      lint_cmd:
+        type: string
+        default: npm run lint
+      run_typecheck:
+        type: boolean
+        default: true
+      typecheck_cmd:
+        type: string
+        default: npm run typecheck
+      run_tests:
+        type: boolean
+        default: true
+      test_cmd:
+        type: string
+        default: npm test
+      run_build:
+        type: boolean
+        default: true
+      build_cmd:
+        type: string
+        default: npm run build
+      run_audit:
+        type: boolean
+        default: true
+      run_gitleaks:
+        type: boolean
+        default: true
+      run_ui_guard:
+        type: boolean
+        default: true
+      ui_start_cmd:
+        type: string
+        default: npm run start
+      ui_port:
+        type: string
+        default: '3000'
+      ui_routes:
+        type: string
+        default: /
+      ui_custom_cmd:
+        type: string
+        default: ''
+      ui_env:
+        type: string
+        default: ''
+      run_docker_build:
+        type: boolean
+        default: true
+    secrets:
+      RUNNER_ROUTER_TOKEN:
+        required: false
+
+jobs:
+  route:
+    runs-on: ubuntu-slim
+    outputs:
+      runs_on: ${{ steps.select.outputs.runs_on }}
+      playwright_workers: ${{ steps.select.outputs.playwright_workers }}
+    steps:
+      - name: Select runner
+        id: select
+        env:
+          RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_ROUTER_TOKEN:-}" ]; then
+            echo 'runs_on=["self-hosted","homelab"]' >> "$GITHUB_OUTPUT"
+            echo 'playwright_workers=2' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${RUNNER_ROUTER_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo '{}')
+
+          SELECTION=$(python3 -c '
+          import json, sys
+          data = json.loads(sys.stdin.read() or "{}")
+          runners = data.get("runners", [])
+          online_labels = set()
+          for runner in runners:
+              if runner.get("status") == "online":
+                  for label in runner.get("labels", []):
+                      name = label.get("name")
+                      if name:
+                          online_labels.add(name)
+          if "ai-server-01" in online_labels:
+              print("[\"self-hosted\",\"ai-server-01\"]\t4")
+          elif "nas-dev-vm" in online_labels:
+              print("[\"self-hosted\",\"nas-dev-vm\"]\t1")
+          else:
+              print("\"ubuntu-latest\"\t2")
+          ' <<< "$RESPONSE")
+
+          RUNS_ON=$(printf '%s' "$SELECTION" | cut -f1)
+          WORKERS=$(printf '%s' "$SELECTION" | cut -f2)
+          echo "runs_on=${RUNS_ON}" >> "$GITHUB_OUTPUT"
+          echo "playwright_workers=${WORKERS}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    env:
+      PLAYWRIGHT_WORKERS: ${{ needs.route.outputs.playwright_workers }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        if: inputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Format check
+        if: inputs.run_format
+        shell: bash
+        run: ${{ inputs.format_cmd }}
+
+      - name: Lint
+        if: inputs.run_lint
+        shell: bash
+        run: ${{ inputs.lint_cmd }}
+
+      - name: Typecheck
+        if: inputs.run_typecheck
+        shell: bash
+        run: ${{ inputs.typecheck_cmd }}
+
+      - name: Tests
+        if: inputs.run_tests
+        shell: bash
+        run: ${{ inputs.test_cmd }}
+
+      - name: Build
+        if: inputs.run_build
+        shell: bash
+        run: ${{ inputs.build_cmd }}
+
+      - name: Dependency security audit
+        if: inputs.run_audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+            pnpm audit --prod --audit-level=high
+          else
+            npm audit --omit=dev --audit-level=high
+          fi
+
+      - name: Secret scan
+        if: inputs.run_gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout UI Guard toolkit
+        if: inputs.run_ui_guard
+        uses: actions/checkout@v4
+        with:
+          repository: Kaynshin/optiond-ci
+          ref: main
+          path: _optiond_ci
+          persist-credentials: false
+
+      - name: Install UI Guard dependencies
+        if: inputs.run_ui_guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix _optiond_ci/ui-guard ci --no-audit --no-fund
+          if [ -z "${PLAYWRIGHT_WS_ENDPOINT:-}" ]; then
+            npx --prefix _optiond_ci/ui-guard playwright-core install chromium
+          fi
+
+      - name: Run UI Guard
+        if: inputs.run_ui_guard
+        shell: bash
+        env:
+          UI_START_CMD: ${{ inputs.ui_start_cmd }}
+          UI_PORT: ${{ inputs.ui_port }}
+          UI_ROUTES: ${{ inputs.ui_routes }}
+          UI_CUSTOM_CMD: ${{ inputs.ui_custom_cmd }}
+          UI_ENV_RAW: ${{ inputs.ui_env }}
+          UI_ARTIFACTS_DIR: ui-guard-artifacts
+        run: |
+          set -euo pipefail
+          if [ -n "${UI_ENV_RAW:-}" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              export "$line"
+            done <<< "$UI_ENV_RAW"
+          fi
+
+          export PORT="${UI_PORT}"
+          export UI_BASE_URL="http://127.0.0.1:${UI_PORT}"
+
+          setsid bash -c "${UI_START_CMD}" > ui-server.log 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            if kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill -TERM "$SERVER_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          READY=0
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              cat ui-server.log
+              exit 1
+            fi
+            if curl -fsS -o /dev/null --max-time 2 "${UI_BASE_URL}"; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            cat ui-server.log
+            exit 1
+          fi
+
+          node _optiond_ci/ui-guard/run-ui-guard.mjs
+
+          if [ -n "${UI_CUSTOM_CMD:-}" ]; then
+            bash -c "${UI_CUSTOM_CMD}"
+          fi
+
+      - name: Upload UI Guard artifacts
+        if: always() && inputs.run_ui_guard
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-guard-artifacts
+          path: ui-guard-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Docker build verification
+        if: inputs.run_docker_build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f Dockerfile ] && command -v docker >/dev/null 2>&1; then
+            IMAGE_TAG="ci-verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker build -t "${IMAGE_TAG}" .
+            docker rmi -f "${IMAGE_TAG}"
+          fi

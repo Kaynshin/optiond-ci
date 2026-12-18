@@ -1,0 +1,6 @@
+services:
+  playwright-server:
+    cpus: '4.0'
+    mem_limit: 4g
+    environment:
+      - PLAYWRIGHT_WORKERS=4

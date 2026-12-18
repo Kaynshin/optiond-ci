@@ -1,0 +1,14 @@
+{
+  "name": "optiond-ui-guard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "guard": "node run-ui-guard.mjs",
+    "test": "node test-self.mjs"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright-core": "1.66.1"
+  }
+}
