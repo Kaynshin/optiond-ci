@@ -20,6 +20,9 @@ on:
     branches: [dev, main]
   push:
     branches: [dev, main]
+permissions:
+  contents: read
+  pull-requests: read
 jobs:
   ci:
     uses: Kaynshin/optiond-ci/.github/workflows/ci-web.yml@main
