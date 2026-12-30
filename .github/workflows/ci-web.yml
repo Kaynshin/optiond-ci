@@ -212,8 +212,10 @@ jobs:
           path: |
             .astro
             node_modules/.astro
-          key: ${{ runner.os }}-astro-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/astro.config.*') }}
-          restore-keys: ${{ runner.os }}-astro-
+          key: ${{ runner.os }}-astro-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'astro.config.*') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-astro-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'astro.config.*') }}-
+            ${{ runner.os }}-astro-${{ github.job }}-
 
       - name: Format check
         if: inputs.run_format
@@ -516,8 +518,10 @@ jobs:
           path: |
             .astro
             node_modules/.astro
-          key: ${{ runner.os }}-astro-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/astro.config.*') }}
-          restore-keys: ${{ runner.os }}-astro-
+          key: ${{ runner.os }}-astro-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'astro.config.*') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-astro-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'astro.config.*') }}-
+            ${{ runner.os }}-astro-${{ github.job }}-
 
       - name: Build
         if: inputs.run_build

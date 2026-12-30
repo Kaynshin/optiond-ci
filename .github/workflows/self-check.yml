@@ -66,8 +66,8 @@ jobs:
                   "inputs": [
                       "go_version", "working_directory", "run_gofmt", "run_vet",
                       "run_golangci_lint", "golangci_lint_version", "run_deps_check",
-                      "run_tests", "test_cmd", "run_vulncheck", "run_gitleaks",
-                      "run_docker_build", "docker_contexts",
+                      "run_tests", "test_cmd", "run_vulncheck", "govulncheck_version",
+                      "run_gitleaks", "run_docker_build", "docker_contexts",
                       "docker_require_non_root", "docker_max_image_size_mb",
                   ],
               },

@@ -20,7 +20,7 @@ on:
         default: true
       golangci_lint_version:
         type: string
-        default: 'latest'
+        default: 'v2.1'
       run_deps_check:
         type: boolean
         default: true
@@ -33,6 +33,9 @@ on:
       run_vulncheck:
         type: boolean
         default: true
+      govulncheck_version:
+        type: string
+        default: 'v1.1.4'
       run_gitleaks:
         type: boolean
         default: true
@@ -139,6 +142,9 @@ jobs:
         with:
           go-version: ${{ inputs.go_version }}
           cache: true
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/go.sum
+            ${{ inputs.working_directory }}/go.mod
 
       - name: Format check (gofmt)
         if: inputs.run_gofmt
@@ -186,15 +192,23 @@ jobs:
         with:
           go-version: ${{ inputs.go_version }}
           cache: true
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/go.sum
+            ${{ inputs.working_directory }}/go.mod
 
       - name: Verify and tidy Go modules
         working-directory: ${{ inputs.working_directory }}
         shell: bash
         run: |
           set -euo pipefail
-          go mod verify
           go mod tidy
+          go mod verify
           git diff --exit-code -- go.mod go.sum
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "::error::go.mod or go.sum has uncommitted or untracked changes after 'go mod tidy'"
+            git status --short -- go.mod go.sum
+            exit 1
+          fi
 
   tests:
     name: Tests (go test -race)
@@ -214,6 +228,9 @@ jobs:
         with:
           go-version: ${{ inputs.go_version }}
           cache: true
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/go.sum
+            ${{ inputs.working_directory }}/go.mod
 
       - name: Tests
         working-directory: ${{ inputs.working_directory }}
@@ -244,14 +261,22 @@ jobs:
         with:
           go-version: ${{ inputs.go_version }}
           cache: true
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/go.sum
+            ${{ inputs.working_directory }}/go.mod
 
       - name: Vulnerability scan (govulncheck)
         if: inputs.run_vulncheck
         working-directory: ${{ inputs.working_directory }}
         shell: bash
+        env:
+          GOVULNCHECK_VERSION: ${{ inputs.govulncheck_version }}
         run: |
           set -euo pipefail
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          GO_BIN="$(go env GOBIN)"
+          GO_BIN="${GO_BIN:-$(go env GOPATH)/bin}"
+          export PATH="${GO_BIN}:${PATH}"
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
           govulncheck ./...
 
       - name: Secret scan
@@ -370,7 +395,8 @@ jobs:
               docker build -t "${IMAGE_TAG}" "${ctx}"
               if [ "${DOCKER_REQUIRE_NON_ROOT}" = "true" ]; then
                 IMAGE_USER=$(docker image inspect --format '{{.Config.User}}' "${IMAGE_TAG}" | tr -d '[:space:]')
-                if [ -z "${IMAGE_USER}" ] || [ "${IMAGE_USER}" = "root" ] || [ "${IMAGE_USER}" = "0" ] || [ "${IMAGE_USER}" = "0:0" ] || [ "${IMAGE_USER}" = "root:root" ]; then
+                IMAGE_USER_UID="${IMAGE_USER%%:*}"
+                if [ -z "${IMAGE_USER_UID}" ] || [ "${IMAGE_USER_UID}" = "root" ] || [ "${IMAGE_USER_UID}" = "0" ]; then
                   echo "::error::Docker image for ${ctx} must run as a non-root user (Config.User='${IMAGE_USER}')"
                   exit 1
                 fi
@@ -378,7 +404,8 @@ jobs:
               IMAGE_SIZE_BYTES=$(docker image inspect --format '{{.Size}}' "${IMAGE_TAG}")
               SIZE_CHECK=$(awk -v size="${IMAGE_SIZE_BYTES}" -v max_mb="${DOCKER_MAX_IMAGE_SIZE_MB}" 'BEGIN { if (max_mb + 0 <= 0) { print "skip" } else if (size + 0 > max_mb * 1024 * 1024) { printf "fail %.2f %.2f", size / (1024 * 1024), max_mb } else { printf "ok %.2f %.2f", size / (1024 * 1024), max_mb } }')
               if [ "${SIZE_CHECK%% *}" = "fail" ]; then
-                echo "::error::Docker image for ${ctx} exceeds max size (${IMAGE_SIZE_BYTES} bytes > ${DOCKER_MAX_IMAGE_SIZE_MB} MB)"
+                SIZE_MB=$(printf '%s' "${SIZE_CHECK}" | awk '{print $2}')
+                echo "::error::Docker image for ${ctx} exceeds max size (${SIZE_MB} MB > ${DOCKER_MAX_IMAGE_SIZE_MB} MB)"
                 exit 1
               fi
             fi

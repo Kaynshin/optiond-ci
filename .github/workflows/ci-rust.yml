@@ -134,6 +134,15 @@ jobs:
           clean: true
           persist-credentials: false
 
+      - name: Expose existing Cargo bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -d "${CARGO_BIN}" ]; then
+            echo "${CARGO_BIN}" >> "$GITHUB_PATH"
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -175,6 +184,15 @@ jobs:
         with:
           clean: true
           persist-credentials: false
+
+      - name: Expose existing Cargo bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -d "${CARGO_BIN}" ]; then
+            echo "${CARGO_BIN}" >> "$GITHUB_PATH"
+          fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -219,7 +237,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo audit --deny warnings
+          cargo-audit audit --deny warnings
 
       - name: Secret scan
         if: inputs.run_gitleaks
@@ -302,6 +320,15 @@ jobs:
           clean: true
           persist-credentials: false
 
+      - name: Expose existing Cargo bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -d "${CARGO_BIN}" ]; then
+            echo "${CARGO_BIN}" >> "$GITHUB_PATH"
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -369,7 +396,8 @@ jobs:
               docker build -t "${IMAGE_TAG}" "${ctx}"
               if [ "${DOCKER_REQUIRE_NON_ROOT}" = "true" ]; then
                 IMAGE_USER=$(docker image inspect --format '{{.Config.User}}' "${IMAGE_TAG}" | tr -d '[:space:]')
-                if [ -z "${IMAGE_USER}" ] || [ "${IMAGE_USER}" = "root" ] || [ "${IMAGE_USER}" = "0" ] || [ "${IMAGE_USER}" = "0:0" ] || [ "${IMAGE_USER}" = "root:root" ]; then
+                IMAGE_USER_UID="${IMAGE_USER%%:*}"
+                if [ -z "${IMAGE_USER_UID}" ] || [ "${IMAGE_USER_UID}" = "root" ] || [ "${IMAGE_USER_UID}" = "0" ]; then
                   echo "::error::Docker image for ${ctx} must run as a non-root user (Config.User='${IMAGE_USER}')"
                   exit 1
                 fi
@@ -377,7 +405,8 @@ jobs:
               IMAGE_SIZE_BYTES=$(docker image inspect --format '{{.Size}}' "${IMAGE_TAG}")
               SIZE_CHECK=$(awk -v size="${IMAGE_SIZE_BYTES}" -v max_mb="${DOCKER_MAX_IMAGE_SIZE_MB}" 'BEGIN { if (max_mb + 0 <= 0) { print "skip" } else if (size + 0 > max_mb * 1024 * 1024) { printf "fail %.2f %.2f", size / (1024 * 1024), max_mb } else { printf "ok %.2f %.2f", size / (1024 * 1024), max_mb } }')
               if [ "${SIZE_CHECK%% *}" = "fail" ]; then
-                echo "::error::Docker image for ${ctx} exceeds max size (${IMAGE_SIZE_BYTES} bytes > ${DOCKER_MAX_IMAGE_SIZE_MB} MB)"
+                SIZE_MB=$(printf '%s' "${SIZE_CHECK}" | awk '{print $2}')
+                echo "::error::Docker image for ${ctx} exceeds max size (${SIZE_MB} MB > ${DOCKER_MAX_IMAGE_SIZE_MB} MB)"
                 exit 1
               fi
             fi

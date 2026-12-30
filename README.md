@@ -196,13 +196,13 @@ jobs:
 | `working_directory` | `'.'` | Répertoire de travail du module Go |
 | `run_gofmt` | `true` | Vérification du formatage `gofmt` |
 | `run_vet` | `true` | Vérification statique `go vet` |
-| `run_golangci_lint` / `golangci_lint_version` | `true` / version épinglée | Lint `golangci-lint` |
-| `run_deps_check` | `true` | Vérification `go mod tidy` / `go mod verify` |
-| `run_tests` / `test_cmd` | `true` / `go test -race ./...` | Exécution des tests Go |
-| `run_vulncheck` | `true` | Audit vulnérabilités `govulncheck` |
+| `run_golangci_lint` / `golangci_lint_version` | `true` / `'v2.1'` | Lint `golangci-lint` (v2 via `golangci-lint-action@v7`) |
+| `run_deps_check` | `true` | Vérification `go mod tidy`, `go mod verify` et diff propre (`go.mod` / `go.sum`) |
+| `run_tests` / `test_cmd` | `true` / `'go test -race -count=1 ./...'` | Exécution des tests Go |
+| `run_vulncheck` / `govulncheck_version` | `true` / `'v1.1.4'` | Audit vulnérabilités `govulncheck` |
 | `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
 | `run_docker_build` / `docker_contexts` | `true` / `'.'` | Vérification `docker build` sur les contextes listés |
-| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / limite MB | Vérification utilisateur non-root et taille maximale d'image Docker |
+| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / `150` | Vérification utilisateur non-root et taille maximale d'image Docker (Mo, `0` pour désactiver) |
 
 ## Intégration dans un projet Rust (`ci-rust.yml`)
 
@@ -247,13 +247,13 @@ jobs:
 | `rust_toolchain` | `'stable'` | Toolchain Rust (`stable`, version précise, etc.) |
 | `working_directory` | `'.'` | Répertoire de travail du crate ou workspace Cargo |
 | `run_fmt` | `true` | Vérification du formatage `cargo fmt --all -- --check` |
-| `run_clippy` / `clippy_cmd` | `true` / `cargo clippy ...` | Lint Clippy |
-| `run_tests` / `test_cmd` | `true` / `cargo test ...` | Exécution des tests Cargo |
-| `run_audit` | `true` | Audit de sécurité `cargo audit` |
+| `run_clippy` / `clippy_cmd` | `true` / `'cargo clippy --all-targets -- -D warnings'` | Lint Clippy |
+| `run_tests` / `test_cmd` | `true` / `'cargo test --locked'` | Exécution des tests Cargo (requiert `Cargo.lock` versionné) |
+| `run_audit` | `true` | Audit de sécurité `cargo-audit audit --deny warnings` (requiert `Cargo.lock` versionné) |
 | `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
-| `run_build` / `build_cmd` | `true` / `cargo build ...` | Compilation release ou binaire cible |
+| `run_build` / `build_cmd` | `true` / `'cargo build --release --locked'` | Compilation release (requiert `Cargo.lock` versionné) |
 | `run_docker_build` / `docker_contexts` | `true` / `'.'` | Vérification `docker build` sur les contextes listés |
-| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / limite MB | Vérification utilisateur non-root et taille maximale d'image Docker |
+| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / `150` | Vérification utilisateur non-root et taille maximale d'image Docker (Mo, `0` pour désactiver) |
 
 ## Mise à jour des serveurs après modification
 
