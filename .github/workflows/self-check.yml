@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c '
-          import glob, json, re, sys, yaml
+          import glob, json, os, re, sys, yaml
 
           files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob("runner/*.yml"))
           for path in files:
@@ -43,7 +43,8 @@ jobs:
               ".github/workflows/ci-web.yml": {
                   "jobs": ["route", "quality", "tests", "security", "build_ui", "docker"],
                   "inputs": [
-                      "package_manager", "node_version", "run_format", "format_cmd",
+                      "package_manager", "pnpm_version", "node_version", "cache_astro",
+                      "run_format", "format_cmd",
                       "run_lint", "lint_cmd", "run_typecheck", "typecheck_cmd",
                       "run_tests", "test_cmd", "run_build", "build_cmd",
                       "run_audit", "run_gitleaks", "run_ui_guard", "ui_start_cmd",
@@ -60,7 +61,29 @@ jobs:
                       "run_docker_build", "docker_contexts",
                   ],
               },
+              ".github/workflows/ci-go.yml": {
+                  "jobs": ["route", "quality", "deps", "tests", "security", "docker"],
+                  "inputs": [
+                      "go_version", "working_directory", "run_gofmt", "run_vet",
+                      "run_golangci_lint", "golangci_lint_version", "run_deps_check",
+                      "run_tests", "test_cmd", "run_vulncheck", "govulncheck_version",
+                      "run_gitleaks", "run_docker_build", "docker_contexts",
+                      "docker_require_non_root", "docker_max_image_size_mb",
+                  ],
+              },
+              ".github/workflows/ci-rust.yml": {
+                  "jobs": ["route", "quality", "tests", "security", "build", "docker"],
+                  "inputs": [
+                      "rust_toolchain", "working_directory", "run_fmt", "run_clippy",
+                      "clippy_cmd", "run_tests", "test_cmd", "run_audit", "run_gitleaks",
+                      "run_build", "build_cmd", "run_docker_build", "docker_contexts",
+                      "docker_require_non_root", "docker_max_image_size_mb",
+                  ],
+              },
           }
+
+          for spec_path in workflow_specs:
+              assert os.path.isfile(spec_path), f"Missing required workflow: {spec_path}"
 
           injection_re = re.compile(r"\$\{\{\s*(github\.event\.|inputs\.)")
 
