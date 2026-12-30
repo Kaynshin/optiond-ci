@@ -1,0 +1,385 @@
+name: CI Rust Reusable
+
+on:
+  workflow_call:
+    inputs:
+      rust_toolchain:
+        type: string
+        default: 'stable'
+      working_directory:
+        type: string
+        default: '.'
+      run_fmt:
+        type: boolean
+        default: true
+      run_clippy:
+        type: boolean
+        default: true
+      clippy_cmd:
+        type: string
+        default: 'cargo clippy --all-targets -- -D warnings'
+      run_tests:
+        type: boolean
+        default: true
+      test_cmd:
+        type: string
+        default: 'cargo test --locked'
+      run_audit:
+        type: boolean
+        default: true
+      run_gitleaks:
+        type: boolean
+        default: true
+      run_build:
+        type: boolean
+        default: true
+      build_cmd:
+        type: string
+        default: 'cargo build --release --locked'
+      run_docker_build:
+        type: boolean
+        default: true
+      docker_contexts:
+        type: string
+        default: '.'
+      docker_require_non_root:
+        type: boolean
+        default: true
+      docker_max_image_size_mb:
+        type: number
+        default: 150
+    secrets:
+      RUNNER_ROUTER_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  route:
+    name: Route
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      runs_on: ${{ steps.select.outputs.runs_on }}
+    steps:
+      - name: Select runner
+        id: select
+        shell: bash
+        env:
+          RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_ROUTER_TOKEN:-}" ]; then
+            echo 'runs_on=["self-hosted","homelab"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TMP_RESP="$(mktemp)"
+          trap 'rm -f "${TMP_RESP}"' EXIT INT TERM
+
+          HTTP_CODE=$(curl --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 2 -sSL \
+            -o "${TMP_RESP}" -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${RUNNER_ROUTER_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || echo "000")
+
+          if [ "${HTTP_CODE}" != "200" ]; then
+            echo "::warning::GitHub runners API returned HTTP ${HTTP_CODE}; falling back to ubuntu-latest"
+            echo 'runs_on="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RUNS_ON=$(python3 -c '
+          import json, sys
+          try:
+              data = json.loads(sys.stdin.read() or "{}")
+          except Exception as exc:
+              print(f"::warning::Failed to parse runners API JSON: {exc}", file=sys.stderr)
+              print("\"ubuntu-latest\"")
+              sys.exit(0)
+          runners = data.get("runners", [])
+          if not isinstance(runners, list):
+              print("\"ubuntu-latest\"")
+              sys.exit(0)
+          online_labels = set()
+          for runner in runners:
+              if isinstance(runner, dict) and runner.get("status") == "online":
+                  for label in runner.get("labels", []):
+                      if isinstance(label, dict):
+                          name = label.get("name")
+                          if name:
+                              online_labels.add(name)
+          if "ai-server-01" in online_labels:
+              print("[\"self-hosted\",\"ai-server-01\"]")
+          elif "nas-dev-vm" in online_labels:
+              print("[\"self-hosted\",\"nas-dev-vm\"]")
+          else:
+              print("\"ubuntu-latest\"")
+          ' < "${TMP_RESP}")
+
+          echo "runs_on=${RUNS_ON}" >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Quality (rustfmt, clippy)
+    needs: route
+    if: ${{ inputs.run_fmt || inputs.run_clippy }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ inputs.working_directory }}
+
+      - name: Format check (rustfmt)
+        if: inputs.run_fmt
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+
+      - name: Lint (clippy)
+        if: inputs.run_clippy
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          CLIPPY_CMD: ${{ inputs.clippy_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${CLIPPY_CMD}"
+
+  tests:
+    name: Tests (cargo test)
+    needs: [route, quality]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_tests }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ inputs.working_directory }}
+
+      - name: Tests
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${TEST_CMD}"
+
+  security:
+    name: Security (cargo-audit + gitleaks)
+    needs: [route, quality, tests]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.run_audit || inputs.run_gitleaks) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        if: inputs.run_audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Dependency security audit (cargo-audit)
+        if: inputs.run_audit
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo audit --deny warnings
+
+      - name: Secret scan
+        if: inputs.run_gitleaks
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          ARCH_RAW="$(uname -m)"
+          case "${ARCH_RAW}" in
+            x86_64|amd64)
+              ARCH="x64"
+              EXPECTED_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+              ;;
+            aarch64|arm64)
+              ARCH="arm64"
+              EXPECTED_SHA256="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+              ;;
+            *)
+              echo "::error::Unsupported architecture for gitleaks: ${ARCH_RAW}"
+              exit 1
+              ;;
+          esac
+
+          CACHE_DIR="${RUNNER_TOOL_CACHE:-/tmp}/gitleaks/${GITLEAKS_VERSION}/${ARCH}"
+          GITLEAKS_BIN="${CACHE_DIR}/gitleaks"
+
+          if [ ! -x "${GITLEAKS_BIN}" ]; then
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
+            ARCHIVE="${TMP_DIR}/gitleaks.tar.gz"
+            URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz"
+            curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL "${URL}" -o "${ARCHIVE}"
+            echo "${EXPECTED_SHA256}  ${ARCHIVE}" | sha256sum -c -
+            tar -xzf "${ARCHIVE}" -C "${TMP_DIR}" gitleaks
+            chmod +x "${TMP_DIR}/gitleaks"
+            mkdir -p "${CACHE_DIR}"
+            mv -f "${TMP_DIR}/gitleaks" "${GITLEAKS_BIN}.tmp.$$"
+            mv -f "${GITLEAKS_BIN}.tmp.$$" "${GITLEAKS_BIN}"
+            rm -rf "${TMP_DIR}"
+            trap - EXIT INT TERM
+          fi
+
+          LOG_RANGE=""
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              LOG_RANGE="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+            elif git cat-file -e "${GITHUB_SHA}~1^{commit}" 2>/dev/null; then
+              LOG_RANGE="${GITHUB_SHA}~1..${GITHUB_SHA}"
+            fi
+          fi
+
+          if [ -n "${LOG_RANGE}" ]; then
+            if [ "$(git rev-list --count "${LOG_RANGE}")" -eq 0 ]; then
+              echo "No commits in range ${LOG_RANGE}; skipping gitleaks scan."
+              exit 0
+            fi
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 --log-opts="${LOG_RANGE}" .
+          else
+            "${GITLEAKS_BIN}" git --no-banner --redact --exit-code 1 .
+          fi
+
+  build:
+    name: Build (cargo release)
+    needs: [route, quality, tests, security]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_build }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ inputs.working_directory }}
+
+      - name: Build
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          BUILD_CMD: ${{ inputs.build_cmd }}
+        run: |
+          set -euo pipefail
+          bash -c "${BUILD_CMD}"
+
+  docker:
+    name: Docker build
+    needs: [route, quality, tests, security, build]
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && inputs.run_docker_build }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runs_on) }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Docker build verification
+        shell: bash
+        env:
+          DOCKER_CONTEXTS: ${{ inputs.docker_contexts }}
+          DOCKER_REQUIRE_NON_ROOT: ${{ inputs.docker_require_non_root }}
+          DOCKER_MAX_IMAGE_SIZE_MB: ${{ inputs.docker_max_image_size_mb }}
+        run: |
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1; then
+            exit 0
+          fi
+          BUILT_TAGS=()
+          cleanup_docker() {
+            for tag in "${BUILT_TAGS[@]}"; do
+              docker rmi -f "${tag}" >/dev/null 2>&1 || true
+            done
+            docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+          }
+          trap cleanup_docker EXIT INT TERM
+          NORMALIZED=$(printf '%s' "${DOCKER_CONTEXTS}" | tr '\r\n\t' '   ')
+          set -f
+          for ctx in $NORMALIZED; do
+            if [ -f "${ctx}/Dockerfile" ]; then
+              FROM_COUNT=$(grep -Eic '^[[:space:]]*FROM[[:space:]]+' "${ctx}/Dockerfile" || true)
+              if [ "${FROM_COUNT}" -lt 2 ]; then
+                echo "::error::Dockerfile in ${ctx} must be multi-stage (found ${FROM_COUNT} FROM directives, expected at least 2)"
+                exit 1
+              fi
+              SAFE_CTX=$(printf '%s' "$ctx" | tr -cs 'a-zA-Z0-9_-' '-' | sed 's/^-*//;s/-*$//')
+              SAFE_CTX="${SAFE_CTX:-root}"
+              IMAGE_TAG="ci-verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SAFE_CTX}"
+              BUILT_TAGS+=("${IMAGE_TAG}")
+              docker build -t "${IMAGE_TAG}" "${ctx}"
+              if [ "${DOCKER_REQUIRE_NON_ROOT}" = "true" ]; then
+                IMAGE_USER=$(docker image inspect --format '{{.Config.User}}' "${IMAGE_TAG}" | tr -d '[:space:]')
+                if [ -z "${IMAGE_USER}" ] || [ "${IMAGE_USER}" = "root" ] || [ "${IMAGE_USER}" = "0" ] || [ "${IMAGE_USER}" = "0:0" ] || [ "${IMAGE_USER}" = "root:root" ]; then
+                  echo "::error::Docker image for ${ctx} must run as a non-root user (Config.User='${IMAGE_USER}')"
+                  exit 1
+                fi
+              fi
+              IMAGE_SIZE_BYTES=$(docker image inspect --format '{{.Size}}' "${IMAGE_TAG}")
+              SIZE_CHECK=$(awk -v size="${IMAGE_SIZE_BYTES}" -v max_mb="${DOCKER_MAX_IMAGE_SIZE_MB}" 'BEGIN { if (max_mb + 0 <= 0) { print "skip" } else if (size + 0 > max_mb * 1024 * 1024) { printf "fail %.2f %.2f", size / (1024 * 1024), max_mb } else { printf "ok %.2f %.2f", size / (1024 * 1024), max_mb } }')
+              if [ "${SIZE_CHECK%% *}" = "fail" ]; then
+                echo "::error::Docker image for ${ctx} exceeds max size (${IMAGE_SIZE_BYTES} bytes > ${DOCKER_MAX_IMAGE_SIZE_MB} MB)"
+                exit 1
+              fi
+            fi
+          done
+          set +f
