@@ -6,9 +6,15 @@ on:
       package_manager:
         type: string
         default: npm
+      pnpm_version:
+        type: string
+        default: ''
       node_version:
         type: string
         default: '22'
+      cache_astro:
+        type: boolean
+        default: false
       run_format:
         type: boolean
         default: false
@@ -161,6 +167,8 @@ jobs:
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
         uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -196,6 +204,16 @@ jobs:
               fi
               ;;
           esac
+
+      - name: Cache Astro
+        if: inputs.cache_astro
+        uses: actions/cache@v4
+        with:
+          path: |
+            .astro
+            node_modules/.astro
+          key: ${{ runner.os }}-astro-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/astro.config.*') }}
+          restore-keys: ${{ runner.os }}-astro-
 
       - name: Format check
         if: inputs.run_format
@@ -242,6 +260,8 @@ jobs:
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
         uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -303,6 +323,8 @@ jobs:
       - name: Setup pnpm
         if: inputs.run_audit && inputs.package_manager == 'pnpm'
         uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
 
       - name: Setup Node.js
         if: inputs.run_audit
@@ -449,6 +471,8 @@ jobs:
       - name: Setup pnpm
         if: inputs.package_manager == 'pnpm'
         uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -484,6 +508,16 @@ jobs:
               fi
               ;;
           esac
+
+      - name: Cache Astro
+        if: inputs.cache_astro
+        uses: actions/cache@v4
+        with:
+          path: |
+            .astro
+            node_modules/.astro
+          key: ${{ runner.os }}-astro-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/astro.config.*') }}
+          restore-keys: ${{ runner.os }}-astro-
 
       - name: Build
         if: inputs.run_build
@@ -548,6 +582,7 @@ jobs:
           fi
 
           export PORT="${UI_PORT}"
+          export HOST="0.0.0.0"
           export HOSTNAME="0.0.0.0"
           UI_HEALTH_URL="http://127.0.0.1:${UI_PORT}"
           if [ -n "${PLAYWRIGHT_WS_ENDPOINT:-}" ] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"127.0.0.1"* ]] && [[ "${PLAYWRIGHT_WS_ENDPOINT}" != *"localhost"* ]]; then

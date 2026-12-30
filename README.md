@@ -1,11 +1,13 @@
 # optiond-ci
 
-Dépôt central public contenant les workflows GitHub Actions réutilisables (`ci-web.yml`, `ci-python.yml`), le kit d'audit UI Playwright (`ui-guard/`) et la stack Docker Compose des runners self-hosted (`runner/`).
+Dépôt central public contenant les workflows GitHub Actions réutilisables (`ci-web.yml`, `ci-python.yml`, `ci-go.yml`, `ci-rust.yml`), le kit d'audit UI Playwright (`ui-guard/`) et la stack Docker Compose des runners self-hosted (`runner/`).
 
 ## Contenu
 
-- `.github/workflows/ci-web.yml` : workflow réutilisable (`workflow_call`) pour projets Web/Node découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Tests` -> `Security` -> `Build & UI Guard` -> `Docker build`) avec routage dynamique des runners (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
+- `.github/workflows/ci-web.yml` : workflow réutilisable (`workflow_call`) pour projets Web/Node (Next.js, React, Astro) découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Tests` -> `Security` -> `Build & UI Guard` -> `Docker build`) avec routage dynamique des runners (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
 - `.github/workflows/ci-python.yml` : workflow réutilisable (`workflow_call`) pour projets Python et multi-stack Python + Frontend découpé en 6 jobs séquentiels (`Route` -> `Quality (lint)` -> `Tests (pytest)` -> `Security (gitleaks)` -> `Frontend build` -> `Docker build`) avec le même routage dynamique des runners.
+- `.github/workflows/ci-go.yml` : workflow réutilisable (`workflow_call`) pour projets Go découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Deps` -> `Tests` -> `Security` -> `Docker build`) avec le même routage dynamique des runners.
+- `.github/workflows/ci-rust.yml` : workflow réutilisable (`workflow_call`) pour projets Rust découpé en 6 jobs séquentiels (`Route` -> `Quality` -> `Tests` -> `Security` -> `Build` -> `Docker build`) avec le même routage dynamique des runners.
 - `.github/workflows/self-check.yml` : validation YAML, invariants de sécurité/rétrocompatibilité, `actionlint`, `shellcheck` et auto-test de `ui-guard` sur ce dépôt.
 - `ui-guard/` : audit Playwright + `axe-core` (Desktop `1440x900` + Mobile `390x844`), aligné sur `playwright-core@1.66.1`.
 - `runner/` : stack Docker Compose (`playwright-server` `mcr.microsoft.com/playwright:v1.66.1-noble` + générateur `sync-repos.sh` pour `ai-server-01` et `nas-dev-vm`).
@@ -36,6 +38,34 @@ jobs:
       RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
 ```
 
+### Exemple Astro avec `ci-web.yml`
+
+```yaml
+name: CI
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  ci:
+    uses: Kaynshin/optiond-ci/.github/workflows/ci-web.yml@main
+    with:
+      package_manager: pnpm
+      cache_astro: true
+      build_cmd: pnpm run build
+      ui_start_cmd: pnpm exec astro preview --host 0.0.0.0 --port 4321
+      ui_port: '4321'
+      ui_routes: /
+    secrets:
+      RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+```
+
 ### Jobs séquentiels de `ci-web.yml`
 
 1. `route` (`Route`) : sélection dynamique du runner (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`) et calcul de `PLAYWRIGHT_WORKERS`.
@@ -50,7 +80,9 @@ jobs:
 | Input | Défaut | Rôle |
 | --- | --- | --- |
 | `package_manager` | `npm` | `npm`, `pnpm` ou `yarn` |
+| `pnpm_version` | `''` | Version `pnpm` passée à `pnpm/action-setup@v4` (vide = lit `packageManager` dans `package.json`) |
 | `node_version` | `'22'` | Version Node.js |
+| `cache_astro` | `false` | Active le cache `.astro` et `node_modules/.astro` dans `quality` et `build_ui` |
 | `run_format` / `format_cmd` | `false` / `npm run format:check` | Vérification formatage |
 | `run_lint` / `lint_cmd` | `true` / `npm run lint` | Lint |
 | `run_typecheck` / `typecheck_cmd` | `true` / `npm run typecheck` | Typecheck |
@@ -119,6 +151,109 @@ jobs:
 | `frontend_build_cmd` | `'npm run build'` | Commande de build frontend |
 | `run_docker_build` | `true` | Active la vérification `docker build` |
 | `docker_contexts` | `'.'` | Liste séparée par espaces ou retours à la ligne des contextes Docker à builder |
+
+## Intégration dans un projet Go (`ci-go.yml`)
+
+Créer `.github/workflows/ci.yml` dans le dépôt cible :
+
+```yaml
+name: CI
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  ci:
+    uses: Kaynshin/optiond-ci/.github/workflows/ci-go.yml@main
+    with:
+      go_version: '1.24'
+      run_golangci_lint: true
+      run_vulncheck: true
+    secrets:
+      RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+```
+
+### Jobs séquentiels de `ci-go.yml`
+
+1. `route` (`Route`) : sélection dynamique du runner (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
+2. `quality` (`Quality`) : vérifications `gofmt`, `go vet` et `golangci-lint` selon les inputs actifs.
+3. `deps` (`Deps`) : vérification de cohérence `go.mod` / `go.sum` si `run_deps_check` est actif.
+4. `tests` (`Tests`) : exécution de `test_cmd` si `run_tests` est actif.
+5. `security` (`Security`) : scan de vulnérabilités `govulncheck` et scan de secrets `gitleaks` (`fetch-depth: 0`).
+6. `docker` (`Docker build`) : vérification `docker build`, contrôle non-root et taille max d'image pour chaque contexte de `docker_contexts`.
+
+### Inputs principaux de `ci-go.yml`
+
+| Input | Défaut | Rôle |
+| --- | --- | --- |
+| `go_version` | `'1.24'` | Version Go |
+| `working_directory` | `'.'` | Répertoire de travail du module Go |
+| `run_gofmt` | `true` | Vérification du formatage `gofmt` |
+| `run_vet` | `true` | Vérification statique `go vet` |
+| `run_golangci_lint` / `golangci_lint_version` | `true` / version épinglée | Lint `golangci-lint` |
+| `run_deps_check` | `true` | Vérification `go mod tidy` / `go mod verify` |
+| `run_tests` / `test_cmd` | `true` / `go test -race ./...` | Exécution des tests Go |
+| `run_vulncheck` | `true` | Audit vulnérabilités `govulncheck` |
+| `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
+| `run_docker_build` / `docker_contexts` | `true` / `'.'` | Vérification `docker build` sur les contextes listés |
+| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / limite MB | Vérification utilisateur non-root et taille maximale d'image Docker |
+
+## Intégration dans un projet Rust (`ci-rust.yml`)
+
+Créer `.github/workflows/ci.yml` dans le dépôt cible :
+
+```yaml
+name: CI
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  ci:
+    uses: Kaynshin/optiond-ci/.github/workflows/ci-rust.yml@main
+    with:
+      rust_toolchain: stable
+      run_clippy: true
+      run_audit: true
+    secrets:
+      RUNNER_ROUTER_TOKEN: ${{ secrets.RUNNER_ROUTER_TOKEN }}
+```
+
+### Jobs séquentiels de `ci-rust.yml`
+
+1. `route` (`Route`) : sélection dynamique du runner (`ai-server-01` -> `nas-dev-vm` -> `ubuntu-latest`).
+2. `quality` (`Quality`) : vérifications `cargo fmt --check` et `clippy_cmd` selon les inputs actifs.
+3. `tests` (`Tests`) : exécution de `test_cmd` si `run_tests` est actif.
+4. `security` (`Security`) : audit `cargo audit` et scan de secrets `gitleaks` (`fetch-depth: 0`).
+5. `build` (`Build`) : compilation via `build_cmd` si `run_build` est actif.
+6. `docker` (`Docker build`) : vérification `docker build`, contrôle non-root et taille max d'image pour chaque contexte de `docker_contexts`.
+
+### Inputs principaux de `ci-rust.yml`
+
+| Input | Défaut | Rôle |
+| --- | --- | --- |
+| `rust_toolchain` | `'stable'` | Toolchain Rust (`stable`, version précise, etc.) |
+| `working_directory` | `'.'` | Répertoire de travail du crate ou workspace Cargo |
+| `run_fmt` | `true` | Vérification du formatage `cargo fmt --all -- --check` |
+| `run_clippy` / `clippy_cmd` | `true` / `cargo clippy ...` | Lint Clippy |
+| `run_tests` / `test_cmd` | `true` / `cargo test ...` | Exécution des tests Cargo |
+| `run_audit` | `true` | Audit de sécurité `cargo audit` |
+| `run_gitleaks` | `true` | Scan de secrets (binaire `gitleaks` épinglé + SHA256, cache local) |
+| `run_build` / `build_cmd` | `true` / `cargo build ...` | Compilation release ou binaire cible |
+| `run_docker_build` / `docker_contexts` | `true` / `'.'` | Vérification `docker build` sur les contextes listés |
+| `docker_require_non_root` / `docker_max_image_size_mb` | `true` / limite MB | Vérification utilisateur non-root et taille maximale d'image Docker |
 
 ## Mise à jour des serveurs après modification
 
